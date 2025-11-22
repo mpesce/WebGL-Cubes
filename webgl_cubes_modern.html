@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<!-- Set the page title that appears in the browser tab -->
+	<title>three.js webgl - cubes (Modern)</title>
+
+	<!-- Specify UTF-8 character encoding for proper text rendering -->
+	<meta charset="utf-8">
+
+	<!-- Configure viewport for responsive design on mobile devices -->
+	<!-- user-scalable=no prevents pinch-to-zoom -->
+	<!-- minimum-scale and maximum-scale lock the zoom level at 1.0 -->
+	<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+
+	<!-- Import map allows us to use ES6 module imports for three.js -->
+	<!-- This maps the bare module specifier "three" to the CDN URL -->
+	<script type="importmap">
+		{
+			"imports": {
+				"three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js"
+			}
+		}
+	</script>
+
+	<style>
+		/* Reset default margin and prevent scrollbars */
+		body {
+			color: #fff; /* White text color */
+			font-family: Monospace; /* Use monospace font for retro computer aesthetic */
+			font-size: 13px; /* Base font size */
+			text-align: center; /* Center-align all text */
+			background-color: #050505; /* Very dark background */
+			margin: 0px; /* Remove default body margin */
+			overflow: hidden; /* Hide scrollbars for immersive fullscreen experience */
+		}
+
+		/* Info text overlay at the top of the page */
+		#info {
+			position: absolute; /* Position independent of page flow */
+			top: 0px; /* Align to top edge */
+			width: 100%; /* Span full width */
+			padding: 5px; /* Small padding around text */
+			z-index: 100; /* Ensure it appears above the 3D canvas */
+		}
+
+		/* Style for hyperlinks */
+		a {
+			color: #ff6b6b; /* Coral red color for links */
+			text-decoration: none; /* Remove underline */
+		}
+
+		/* Hover effect for links */
+		a:hover {
+			text-decoration: underline; /* Add underline on hover */
+		}
+
+		/* Performance stats display in top-left corner */
+		#stats {
+			position: absolute; /* Position independent of page flow */
+			top: 0; /* Align to top edge */
+			left: 0; /* Align to left edge */
+			font-family: Monospace; /* Monospace font for numeric alignment */
+			font-size: 11px; /* Smaller text for stats */
+			color: #00ff00; /* Bright green color (classic terminal style) */
+			background: rgba(0, 0, 0, 0.5); /* Semi-transparent black background */
+			padding: 5px; /* Padding around stats text */
+			z-index: 100; /* Ensure it appears above the 3D canvas */
+		}
+
+		/* Container for the WebGL canvas */
+		#container {
+			width: 100%; /* Full width */
+			height: 100vh; /* Full viewport height */
+		}
+	</style>
+</head>
+<body>
+	<!-- Main container that will hold the WebGL renderer's canvas -->
+	<div id="container"></div>
+
+	<!-- Information overlay showing what the demo does -->
+	<div id="info">
+		<a href="https://threejs.org" target="_blank">three.js</a> webgl - 150,000 cubes animated on GPU (1.8M triangles)
+		<br>
+		Modern version with full comments
+	</div>
+
+	<!-- Performance statistics display (FPS, frame time, memory) -->
+	<div id="stats">
+		FPS: <span id="fps">0</span> |
+		Frame: <span id="ms">0</span>ms |
+		Triangles: 1,800,000
+	</div>
+
+	<!-- Vertex shader: runs once per vertex (each corner of each triangle) -->
+	<!-- This shader handles the rotation animation of each cube on the GPU -->
+	<script type="x-shader/x-vertex" id="vertexShader">
+		// Uniform variable controlled from JavaScript - drives the animation over time
+		uniform float amplitude;
+
+		// Varying variables are passed from vertex shader to fragment shader
+		// vViewPosition: vertex position in view (camera) space for lighting calculations
+		varying vec3 vViewPosition;
+		// vNormal: surface normal direction for lighting calculations
+		varying vec3 vNormal;
+
+		// Rotates a 3D vector by a quaternion (4D rotation representation)
+		// Quaternions are more efficient than matrices for rotations
+		// v: vector to rotate, q: quaternion (x, y, z, w)
+		vec3 rotateVectorByQuaternion( vec3 v, vec4 q ) {
+			// Initialize destination vector
+			vec3 dest = vec3( 0.0 );
+
+			// Extract vector components for readability
+			float x = v.x, y = v.y, z = v.z;
+
+			// Extract quaternion components (x, y, z are axis, w is angle)
+			float qx = q.x, qy = q.y, qz = q.z, qw = q.w;
+
+			// Step 1: Calculate quaternion * vector (forward rotation)
+			// This uses the quaternion multiplication formula
+			float ix = qw * x + qy * z - qz * y,
+				 iy = qw * y + qz * x - qx * z,
+				 iz = qw * z + qx * y - qy * x,
+				 iw = -qx * x - qy * y - qz * z;
+
+			// Step 2: Calculate result * inverse quaternion (complete the rotation)
+			// Inverse quaternion has negated x, y, z components
+			dest.x = ix * qw + iw * -qx + iy * -qz - iz * -qy;
+			dest.y = iy * qw + iw * -qy + iz * -qx - ix * -qz;
+			dest.z = iz * qw + iw * -qz + ix * -qy - iy * -qx;
+
+			// Return the rotated vector
+			return dest;
+		}
+
+		// Converts axis-angle representation to quaternion
+		// axis: normalized vector representing rotation axis
+		// angle: rotation angle in radians
+		vec4 axisAngleToQuaternion( vec3 axis, float angle ) {
+			// Initialize quaternion
+			vec4 dest = vec4( 0.0 );
+
+			// Half-angle formula for quaternion conversion
+			float halfAngle = angle / 2.0,
+				 s = sin( halfAngle );
+
+			// Quaternion components: (axis * sin(angle/2), cos(angle/2))
+			dest.x = axis.x * s;
+			dest.y = axis.y * s;
+			dest.z = axis.z * s;
+			dest.w = cos( halfAngle );
+
+			// Return the quaternion
+			return dest;
+		}
+
+		// Main vertex shader function - called for each vertex
+		void main() {
+			// Create rotation specification: rotate around Y-axis (0, 1, 0)
+			// The rotation angle is based on the color value (which stores cube center)
+			// and the amplitude uniform (which increases over time)
+			// length(color) gives distance from origin, creating varied rotation speeds
+			vec4 rotation = vec4( 0.0, 1.0, 0.0, amplitude * length( color ) * 0.001 );
+
+			// Convert axis-angle to quaternion for efficient rotation
+			vec4 qRotation = axisAngleToQuaternion( rotation.xyz, rotation.w );
+
+			// Rotate vertex position around its cube's center
+			// position - color: translate to origin (color stores cube center)
+			// rotateVectorByQuaternion: apply rotation
+			// + color: translate back to original position
+			vec3 newPosition = rotateVectorByQuaternion( position - color, qRotation ) + color;
+
+			// Rotate the normal vector the same way for correct lighting
+			// normalMatrix converts normals from model space to view space
+			vNormal = normalMatrix * rotateVectorByQuaternion( normal, qRotation );
+
+			// Transform vertex position to view (camera) space
+			// modelViewMatrix combines model and view transformations
+			vec4 mvPosition = modelViewMatrix * vec4( newPosition, 1.0 );
+
+			// Store view position for fragment shader lighting calculations
+			// Negate because we want vector FROM vertex TO camera
+			vViewPosition = -mvPosition.xyz;
+
+			// Transform to clip space (final position for rasterization)
+			// projectionMatrix applies perspective projection
+			gl_Position = projectionMatrix * mvPosition;
+		}
+	</script>
+
+	<!-- Fragment shader: runs once per pixel to determine color -->
+	<!-- This shader implements custom lighting with three light sources -->
+	<script type="x-shader/x-fragment" id="fragmentShader">
+		// Varying variables received from vertex shader (interpolated per pixel)
+		varying vec3 vViewPosition;
+		varying vec3 vNormal;
+
+		// Main fragment shader function - called for each pixel
+		void main() {
+			// Normalize the interpolated normal (interpolation can change length)
+			vec3 normal = normalize( vNormal );
+
+			// ===== LIGHT 1: Directional Light =====
+			// Simulates sunlight - parallel rays from a direction
+			const vec3 lightCol1 = vec3( 0.5, 0.8, 1.0 ); // Cool blue-white color
+			const vec3 lightDir1 = vec3( 0.0, -1.0, 0.0 ); // Points downward (from above)
+			const float intensity1 = 0.5; // Medium brightness
+
+			// Transform light direction to view space
+			vec4 lDirection1 = viewMatrix * vec4( lightDir1, 0.0 );
+			// Normalize the direction vector
+			vec3 lightVec1 = normalize( lDirection1.xyz );
+
+			// ===== LIGHT 2: Point Light at Origin =====
+			// Emits light in all directions from a point, with distance falloff
+			const vec3 lightPos2 = vec3( 0.0, 0.0, 0.0 ); // At world origin
+			const vec3 lightCol2 = vec3( 1.0, 0.5, 0.0 ); // Warm orange color
+			const float maxDistance2 = 2000.0; // Maximum effective range
+			const float intensity2 = 1.5; // High brightness
+
+			// Transform light position to view space
+			vec4 lPosition = viewMatrix * vec4( lightPos2, 1.0 );
+			// Calculate vector from light to fragment
+			vec3 lVector = lPosition.xyz + vViewPosition.xyz;
+
+			// Normalize direction to light
+			vec3 lightVec2 = normalize( lVector );
+			// Calculate distance attenuation (1.0 at light, 0.0 at maxDistance)
+			float lDistance2 = 1.0 - min( ( length( lVector ) / maxDistance2 ), 1.0 );
+
+			// ===== LIGHT 3: Point Light Below and Behind =====
+			// Another point light for additional color and depth
+			const vec3 lightPos3 = vec3( 0.0, -1000.0, 1000.0 ); // Below and behind origin
+			const vec3 lightCol3 = vec3( 1.0, 0.1, 0.0 ); // Deep red color
+			const float maxDistance3 = 3000.0; // Larger effective range
+			const float intensity3 = 1.0; // Medium-high brightness
+
+			// Transform light position to view space
+			vec4 lPosition3 = viewMatrix * vec4( lightPos3, 1.0 );
+			// Calculate vector from light to fragment
+			vec3 lVector3 = lPosition3.xyz + vViewPosition.xyz;
+
+			// Normalize direction to light
+			vec3 lightVec3 = normalize( lVector3 );
+			// Calculate distance attenuation
+			float lDistance3 = 1.0 - min( ( length( lVector3 ) / maxDistance3 ), 1.0 );
+
+			// ===== LIGHTING CALCULATIONS =====
+			// Calculate diffuse lighting for each light source
+			// Diffuse: max(N·L, 0) where N is normal and L is light direction
+
+			// Light 1: Directional light (no distance falloff)
+			float diffuse1 = intensity1 * max( dot( normal, lightVec1 ), 0.0 );
+
+			// Light 2: Point light with distance attenuation
+			float diffuse2 = intensity2 * max( dot( normal, lightVec2 ), 0.0 ) * lDistance2;
+
+			// Light 3: Point light with distance attenuation
+			float diffuse3 = intensity3 * max( dot( normal, lightVec3 ), 0.0 ) * lDistance3;
+
+			// Combine all three lights: multiply each diffuse term by its color and sum
+			// This creates the final pixel color with multi-colored lighting
+			gl_FragColor = vec4( diffuse1 * lightCol1 + diffuse2 * lightCol2 + diffuse3 * lightCol3, 1.0 );
+		}
+	</script>
+
+	<!-- Main JavaScript code using ES6 modules -->
+	<script type="module">
+		// Import three.js library from CDN
+		import * as THREE from 'three';
+
+		// ===== Global Variables =====
+		// These are declared at module scope to be accessible across functions
+		let container; // DOM element that holds the canvas
+		let camera; // Virtual camera defining viewpoint
+		let scene; // Container for all 3D objects
+		let renderer; // WebGL renderer that draws the scene
+		let mesh; // The single mesh containing all 150,000 cubes
+		let uniforms; // Shader uniform variables (passed to GPU)
+		let clock; // Tracks elapsed time for animations
+
+		// Performance monitoring variables
+		let frameCount = 0; // Counts rendered frames
+		let lastTime = performance.now(); // Timestamp of last FPS update
+		let lastFrameTime = 0; // Time taken for last frame
+
+		// ===== Initialization Function =====
+		// Sets up the entire 3D scene, geometry, materials, and renderer
+		function init() {
+			// Get reference to container div
+			container = document.getElementById('container');
+
+			// Create perspective camera (simulates human eye perspective)
+			// Parameters: FOV (37°), aspect ratio, near plane (1), far plane (8000)
+			camera = new THREE.PerspectiveCamera(
+				37, // Field of view in degrees (narrower = more zoomed in)
+				window.innerWidth / window.innerHeight, // Aspect ratio matches window
+				1, // Near clipping plane (objects closer than this are not rendered)
+				8000 // Far clipping plane (objects farther than this are not rendered)
+			);
+
+			// Position camera in 3D space
+			camera.position.z = 2750; // Move back from origin
+			camera.position.y = 1250; // Move up from origin
+
+			// Create scene object (holds all 3D objects, lights, etc.)
+			scene = new THREE.Scene();
+
+			// Point camera at scene center (0, 0, 0)
+			camera.lookAt(scene.position);
+
+			// ===== Geometry Generation =====
+			// We're creating 150,000 cubes, each made of 12 triangles (6 faces × 2 triangles per face)
+			const numCubes = 150000; // Number of individual cubes
+			const trianglesPerCube = 12; // 6 faces × 2 triangles per face
+			const triangles = trianglesPerCube * numCubes; // Total triangles: 1,800,000
+
+			// Create buffer geometry (modern three.js geometry type)
+			// BufferGeometry stores vertex data in typed arrays for GPU efficiency
+			const geometry = new THREE.BufferGeometry();
+
+			// Calculate how many vertices we need (3 vertices per triangle)
+			const vertexCount = triangles * 3;
+
+			// Allocate typed arrays for vertex attributes
+			// Float32Array is optimal for GPU transfer
+			const positions = new Float32Array(vertexCount * 3); // x, y, z per vertex
+			const normals = new Float32Array(vertexCount * 3); // nx, ny, nz per vertex
+			const colors = new Float32Array(vertexCount * 3); // r, g, b per vertex
+
+			// Set attributes on geometry
+			// Each attribute is a buffer of data sent to the GPU
+			geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+			geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+			geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+			// ===== Cube Generation Parameters =====
+			const n = 8000; // Spread of cube distribution in 3D space
+			const n2 = n / 2; // Half spread (for centering)
+			const d = 10; // Size of individual cube (edge length)
+			const d2 = d / 2; // Half size (for centering)
+
+			// Helper objects reused during generation (avoiding garbage collection)
+			const color = new THREE.Color(); // For color calculations
+			const pA = new THREE.Vector3(); // Triangle vertex A
+			const pB = new THREE.Vector3(); // Triangle vertex B
+			const pC = new THREE.Vector3(); // Triangle vertex C
+			const cb = new THREE.Vector3(); // Edge vector C to B
+			const ab = new THREE.Vector3(); // Edge vector A to B
+			const m = new THREE.Matrix4(); // Transformation matrix for lookAt
+			const m2 = new THREE.Matrix4(); // Combined transformation matrix
+			const e = new THREE.Vector3(0, 0, 0); // Eye position for lookAt
+			const t = new THREE.Vector3(); // Cube center position
+			const tt = new THREE.Vector3(); // Random target for lookAt
+			const u = new THREE.Vector3(0, 1, 0); // Up vector for lookAt
+
+			// Define cube vertices (8 corners of a cube)
+			// Front face (z = 0)
+			const v1 = new THREE.Vector3(0, 0, 0); // Bottom-left-front
+			const v2 = new THREE.Vector3(d, 0, 0); // Bottom-right-front
+			const v3 = new THREE.Vector3(d, d, 0); // Top-right-front
+			const v4 = new THREE.Vector3(0, d, 0); // Top-left-front
+			// Back face (z = d)
+			const v1b = new THREE.Vector3(0, 0, d); // Bottom-left-back
+			const v2b = new THREE.Vector3(d, 0, d); // Bottom-right-back
+			const v3b = new THREE.Vector3(d, d, d); // Top-right-back
+			const v4b = new THREE.Vector3(0, d, d); // Top-left-back
+
+			// ===== Triangle Addition Function =====
+			// Adds a single triangle to the geometry buffers
+			// k: triangle index, x/y/z: cube center, va/vb/vc: triangle vertices
+			function addTriangle(k, x, y, z, vc, vb, va) {
+				// Copy vertices (to avoid modifying originals)
+				pA.copy(va);
+				pB.copy(vb);
+				pC.copy(vc);
+
+				// Set cube center position and scale it
+				t.set(x, y, z);
+				t.multiplyScalar(0.5); // Scale down the position
+
+				// Create lookAt matrix (random rotation for variety)
+				m.lookAt(e, tt, u);
+
+				// Create translation matrix to move cube to its position
+				m2.makeTranslation(t.x, t.y, t.z);
+
+				// Combine translation and rotation
+				m2.multiply(m);
+
+				// Transform all three vertices by the combined matrix
+				pA.applyMatrix4(m2);
+				pB.applyMatrix4(m2);
+				pC.applyMatrix4(m2);
+
+				// Extract transformed coordinates
+				const ax = pA.x, ay = pA.y, az = pA.z;
+				const bx = pB.x, by = pB.y, bz = pB.z;
+				const cx = pC.x, cy = pC.y, cz = pC.z;
+
+				// Calculate buffer index (9 values per triangle: 3 vertices × 3 components)
+				const j = k * 9;
+
+				// Write vertex positions to buffer
+				positions[j] = ax;     positions[j + 1] = ay; positions[j + 2] = az;
+				positions[j + 3] = bx; positions[j + 4] = by; positions[j + 5] = bz;
+				positions[j + 6] = cx; positions[j + 7] = cy; positions[j + 8] = cz;
+
+				// ===== Calculate Face Normal =====
+				// Normal is perpendicular to the triangle surface (for lighting)
+				// Formula: normal = (C - B) × (A - B) normalized
+
+				// Update vectors with transformed positions
+				pA.set(ax, ay, az);
+				pB.set(bx, by, bz);
+				pC.set(cx, cy, cz);
+
+				// Calculate edge vectors
+				cb.subVectors(pC, pB); // Vector from B to C
+				ab.subVectors(pA, pB); // Vector from B to A
+
+				// Cross product gives perpendicular vector (normal)
+				cb.cross(ab);
+
+				// Normalize to unit length (required for lighting calculations)
+				cb.normalize();
+
+				// Extract normal components
+				const nx = cb.x, ny = cb.y, nz = cb.z;
+
+				// Write same normal for all three vertices (flat shading)
+				normals[j] = nx;     normals[j + 1] = ny; normals[j + 2] = nz;
+				normals[j + 3] = nx; normals[j + 4] = ny; normals[j + 5] = nz;
+				normals[j + 6] = nx; normals[j + 7] = ny; normals[j + 8] = nz;
+
+				// ===== Store Cube Center as Color =====
+				// Clever trick: use color attribute to store cube center position
+				// The shader uses this to know where to rotate around
+				// Normalize to 0-1 range by dividing by spread
+				color.setRGB(
+					(t.x + n2) / n, // Normalized x position
+					(t.y + n2) / n, // Normalized y position
+					(t.z + n2) / n  // Normalized z position
+				);
+
+				// Write same color (cube center) for all three vertices
+				colors[j] = color.r;     colors[j + 1] = color.g; colors[j + 2] = color.b;
+				colors[j + 3] = color.r; colors[j + 4] = color.g; colors[j + 5] = color.b;
+				colors[j + 6] = color.r; colors[j + 7] = color.g; colors[j + 8] = color.b;
+			}
+
+			// ===== Generate All Cubes =====
+			// Loop through all triangles, 12 at a time (one cube = 12 triangles)
+			for (let i = 0; i < triangles; i += 12) {
+				// Generate random position for this cube
+				// Use varying multipliers (0.5 to 2) for interesting distribution
+				const x = THREE.MathUtils.randFloat(0.1 * n, 0.2 * n) *
+						  (Math.random() > 0.5 ? 1 : -1) *
+						  THREE.MathUtils.randFloat(0.5, 2);
+				const y = THREE.MathUtils.randFloat(0.1 * n, 0.2 * n) *
+						  (Math.random() > 0.5 ? 1 : -1) *
+						  THREE.MathUtils.randFloat(0.5, 2);
+				const z = THREE.MathUtils.randFloat(0.1 * n, 0.2 * n) *
+						  (Math.random() > 0.5 ? 1 : -1) *
+						  THREE.MathUtils.randFloat(0.5, 2);
+
+				// Generate random target for lookAt (rotation variety)
+				tt.set(Math.random(), Math.random(), Math.random());
+
+				// Add all 12 triangles for this cube (6 faces × 2 triangles per face)
+
+				// Front face (z = 0)
+				addTriangle(i,     x, y, z, v1, v2, v4); // Triangle 1: bottom-left, bottom-right, top-left
+				addTriangle(i + 1, x, y, z, v2, v3, v4); // Triangle 2: bottom-right, top-right, top-left
+
+				// Back face (z = d)
+				addTriangle(i + 2, x, y, z, v4b, v2b, v1b); // Triangle 1
+				addTriangle(i + 3, x, y, z, v4b, v3b, v2b); // Triangle 2
+
+				// Bottom face (y = 0)
+				addTriangle(i + 4, x, y, z, v1b, v2, v1); // Triangle 1
+				addTriangle(i + 5, x, y, z, v1b, v2b, v2); // Triangle 2
+
+				// Right face (x = d)
+				addTriangle(i + 6, x, y, z, v2b, v3, v2); // Triangle 1
+				addTriangle(i + 7, x, y, z, v2b, v3b, v3); // Triangle 2
+
+				// Top face (y = d)
+				addTriangle(i + 8, x, y, z, v3b, v4, v3); // Triangle 1
+				addTriangle(i + 9, x, y, z, v3b, v4b, v4); // Triangle 2
+
+				// Left face (x = 0)
+				addTriangle(i + 10, x, y, z, v1, v4, v1b); // Triangle 1
+				addTriangle(i + 11, x, y, z, v4, v4b, v1b); // Triangle 2
+			}
+
+			// Compute bounding sphere (used for frustum culling optimization)
+			geometry.computeBoundingSphere();
+
+			// ===== Shader Material Setup =====
+			// Define uniform variables (values passed from JavaScript to shaders)
+			uniforms = {
+				// amplitude: controls animation progress, increases over time
+				amplitude: { value: 0.0 }
+			};
+
+			// Create shader material with custom vertex and fragment shaders
+			const material = new THREE.ShaderMaterial({
+				uniforms: uniforms, // Pass uniform variables to shaders
+				vertexShader: document.getElementById('vertexShader').textContent, // Get vertex shader code
+				fragmentShader: document.getElementById('fragmentShader').textContent, // Get fragment shader code
+				vertexColors: true // Enable per-vertex colors (we use this for cube centers)
+			});
+
+			// ===== Create Mesh and Add to Scene =====
+			// Mesh combines geometry (shape) and material (appearance)
+			mesh = new THREE.Mesh(geometry, material);
+			scene.add(mesh); // Add mesh to scene so it gets rendered
+
+			// ===== WebGL Renderer Setup =====
+			// Create renderer with optimized settings
+			renderer = new THREE.WebGLRenderer({
+				antialias: false, // Disable antialiasing for better performance
+				alpha: true // Enable transparency for background
+			});
+
+			// Set clear color (background) to very dark gray
+			renderer.setClearColor(0x050505, 1);
+
+			// Set renderer size to fill window
+			renderer.setSize(window.innerWidth, window.innerHeight);
+
+			// Enable pixel ratio support for high-DPI displays (Retina, etc.)
+			renderer.setPixelRatio(window.devicePixelRatio);
+
+			// Append renderer's canvas to container div
+			container.appendChild(renderer.domElement);
+
+			// ===== Initialize Clock =====
+			// Clock tracks time for delta time calculations
+			clock = new THREE.Clock();
+
+			// ===== Event Listeners =====
+			// Listen for window resize events to update camera and renderer
+			window.addEventListener('resize', onWindowResize, false);
+		}
+
+		// ===== Window Resize Handler =====
+		// Called when browser window is resized
+		function onWindowResize() {
+			// Update camera aspect ratio to match new window dimensions
+			camera.aspect = window.innerWidth / window.innerHeight;
+
+			// Recalculate projection matrix with new aspect ratio
+			// This prevents distortion when window changes shape
+			camera.updateProjectionMatrix();
+
+			// Resize renderer to match new window size
+			renderer.setSize(window.innerWidth, window.innerHeight);
+		}
+
+		// ===== Animation Loop =====
+		// Called repeatedly (typically 60 times per second)
+		function animate() {
+			// Request next frame (browser optimizes timing)
+			requestAnimationFrame(animate);
+
+			// Render the current frame
+			render();
+
+			// Update performance statistics
+			updateStats();
+		}
+
+		// ===== Render Function =====
+		// Updates animation and renders one frame
+		function render() {
+			// Get current time in seconds since page load
+			const time = Date.now() * 0.001;
+
+			// Get delta time (time since last frame) for smooth animation
+			const delta = clock.getDelta();
+
+			// Rotate entire mesh of cubes slowly
+			mesh.rotation.x = time * 0.025; // Rotate around X axis
+			mesh.rotation.y = time * 0.05;  // Rotate around Y axis (faster)
+
+			// Increase amplitude uniform (drives per-cube rotation in shader)
+			// Each cube rotates around its own center at varying speeds
+			uniforms.amplitude.value += 2 * delta;
+
+			// Render the scene from the camera's viewpoint
+			renderer.render(scene, camera);
+		}
+
+		// ===== Performance Statistics =====
+		// Updates FPS and frame time display
+		function updateStats() {
+			// Increment frame counter
+			frameCount++;
+
+			// Get current timestamp
+			const currentTime = performance.now();
+
+			// Calculate time since last update
+			const deltaTime = currentTime - lastTime;
+
+			// Update stats every second (1000ms)
+			if (deltaTime >= 1000) {
+				// Calculate frames per second
+				const fps = Math.round((frameCount * 1000) / deltaTime);
+
+				// Calculate average frame time in milliseconds
+				const ms = Math.round(deltaTime / frameCount);
+
+				// Update display
+				document.getElementById('fps').textContent = fps;
+				document.getElementById('ms').textContent = ms;
+
+				// Reset counters
+				frameCount = 0;
+				lastTime = currentTime;
+			}
+		}
+
+		// ===== Start Everything =====
+		// Call init to set up scene, then start animation loop
+		init();
+		animate();
+	</script>
+</body>
+</html>
