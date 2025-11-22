@@ -438,11 +438,11 @@
 				// ===== Store Cube Center as Color =====
 				// Clever trick: use color attribute to store cube center position
 				// The shader uses this to know where to rotate around
-				// Normalize to 0-1 range by dividing by spread
+				// Store actual world coordinates - shader uses length(color) for rotation speed
 				color.setRGB(
-					(t.x + n2) / n, // Normalized x position
-					(t.y + n2) / n, // Normalized y position
-					(t.z + n2) / n  // Normalized z position
+					t.x, // Actual x position (not normalized - needed for rotation speed)
+					t.y, // Actual y position
+					t.z  // Actual z position
 				);
 
 				// Write same color (cube center) for all three vertices
